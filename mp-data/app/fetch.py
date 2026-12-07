@@ -43,7 +43,11 @@ def all_inner_codes(cfg):
 
 
 def fetch_quotes(conn, cfg, codes):
-    q = sources.quotes(codes, raw_dir=RAW_DIR)
+    try:
+        q = sources.quotes(codes, raw_dir=RAW_DIR)
+    except Exception as e:  # noqa: BLE001 实时接口不可用时降级到日线
+        print("[quotes] 实时行情不可用（%s），改用日线兜底" % e)
+        return fetch_quotes_from_kline(conn, codes)
     stored = 0
     for code, item in q.items():
         date = item["date"]
@@ -72,11 +76,46 @@ def fetch_quotes(conn, cfg, codes):
     return q
 
 
+def fetch_quotes_from_kline(conn, codes):
+    """用日线兜底当日行情：日线自带结算价与持仓量，口径与实时接口一致。"""
+    stored = 0
+    latest = ""
+    for code in codes:
+        try:
+            bars = sources.daily_kline(code, raw_dir=RAW_DIR)
+        except Exception as e:  # noqa: BLE001
+            print("[quotes] %s 日线也失败：%s" % (code, e))
+            continue
+        if not bars:
+            continue
+        b = bars[-1]
+        date = b["d"]
+        if not date:
+            continue
+        latest = max(latest, date)
+        for sid, unit, val in (("settle", "元/吨", b["s"]),
+                               ("close", "元/吨", b["c"]),
+                               ("oi", "手", b["p"])):
+            if val and val > 0:
+                db.upsert(conn, "A1.%s.%s" % (code, sid), date, val,
+                          unit=unit, source="sina.kline", sample=code)
+        if b["v"] is not None and b["v"] >= 0:
+            db.upsert(conn, "A1.%s.volume" % code, date, b["v"],
+                      unit="手", source="sina.kline", sample=code)
+        stored += 1
+    print("[quotes] 日线兜底完成：%d 个合约，最新日期 %s" % (stored, latest or "-"))
+    return {}
+
+
 def fetch_foreign(conn, cfg):
     syms = list(cfg.get("foreign", {}).keys())
     if not syms:
         return {}
-    fr = sources.foreign(syms, raw_dir=RAW_DIR)
+    try:
+        fr = sources.foreign(syms, raw_dir=RAW_DIR)
+    except Exception as e:  # noqa: BLE001 实时接口不可用时降级到日线
+        print("[foreign] 实时外盘不可用（%s），改用日线兜底" % e)
+        return fetch_foreign_from_kline(conn, syms)
     for sym, item in fr.items():
         if item["date"] and item["last"] is not None:
             db.upsert(conn, "A3.%s.close" % sym, item["date"], item["last"],
@@ -85,21 +124,49 @@ def fetch_foreign(conn, cfg):
     return fr
 
 
+def fetch_foreign_from_kline(conn, syms):
+    """用外盘日线兜底：取最近一根收盘价。"""
+    out = {}
+    for sym in syms:
+        try:
+            bars = sources.global_daily_kline(sym, raw_dir=RAW_DIR)
+        except Exception as e:  # noqa: BLE001
+            print("[foreign] %s 日线也失败：%s" % (sym, e))
+            continue
+        if not bars:
+            continue
+        b = bars[-1]
+        if not b["date"] or b["close"] is None:
+            continue
+        db.upsert(conn, "A3.%s.close" % sym, b["date"], b["close"],
+                  unit="美分/蒲", source="sina.gkline", sample=sym)
+        out[sym] = {"date": b["date"], "last": b["close"]}
+    print("[foreign] 日线兜底完成：%d 个" % len(out))
+    return out
+
+
 def fetch_fx(conn, cfg):
     fxc = cfg.get("fx") or {}
     if not fxc.get("symbol"):
         return
+    row = None
+    src = "sina"
     try:
         row = sources.fx_rate(fxc["symbol"], raw_dir=RAW_DIR)
-    except Exception as e:  # noqa: BLE001
-        print("[fx] 汇率抓取失败（不影响主流程）: %s" % e)
-        return
+    except Exception as e:  # noqa: BLE001 实时接口不可用时降级
+        print("[fx] 新浪汇率不可用（%s），改用公开汇率接口" % e)
+        src = "er-api"
+        try:
+            row = sources.fx_rate_backup(raw_dir=RAW_DIR)
+        except Exception as e2:  # noqa: BLE001
+            print("[fx] 汇率兜底也失败：%s" % e2)
+            return
     if not row:
         print("[fx] 汇率无数据")
         return
     date = row["date"] or datetime.date.today().isoformat()
     db.upsert(conn, fxc["series"], date, row["value"], unit="CNY/USD",
-              source="sina", sample=fxc["symbol"], quality="ok")
+              source=src, sample=fxc["symbol"], quality="ok")
     print("[fx] %s = %.4f" % (fxc["symbol"], row["value"]))
 
 
@@ -326,6 +393,8 @@ def main():
 
     codes = all_inner_codes(cfg)
     repair_recent_settles(conn, codes)
+    # 先提交：日线补回来的结算价不能因为后续某个源出错而丢掉
+    conn.commit()
     fetch_quotes(conn, cfg, codes)
     fetch_foreign(conn, cfg)
     fetch_fx(conn, cfg)

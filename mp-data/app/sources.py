@@ -22,6 +22,9 @@ CTX = ssl.create_default_context()
 QUOTE_URL = "http://hq.sinajs.cn/list="
 KLINE_URL = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
              "var%20t=/InnerFuturesNewService.getDailyKLine?symbol=")
+GLOBAL_KLINE_URL = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
+                    "var%20t=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=")
+ERAPI_URL = "https://open.er-api.com/v6/latest/USD"
 SPOT_URL = "https://www.100ppi.com/sf/day-%s.html"
 SINA_NEWS_URL = ("https://zhibo.sina.com.cn/api/zhibo/feed"
                  "?page=%d&page_size=%d&zhibo_id=152&tag_id=0&dire=f&dpc=1")
@@ -120,6 +123,28 @@ def fx_rate(symbol="susdcny", raw_dir=None):
     if not vals:
         return None
     return {"value": sum(vals) / len(vals), "date": f[-1] or None}
+
+
+def fx_rate_backup(raw_dir=None):
+    """汇率兜底（open.er-api.com，免密钥）。返回 {'value','date'} 或 None。
+
+    hq.sinajs.cn 被封时用，价格是每日参考价，与新浪中间价口径接近。
+    """
+    text = _get(ERAPI_URL, encoding="utf-8", raw_dir=raw_dir, tag="erapi_fx")
+    data = json.loads(text)
+    cny = (data.get("rates") or {}).get("CNY")
+    if not cny:
+        return None
+    day = None
+    m = re.search(r"(\d{1,2}) (\w{3}) (\d{4})", data.get("time_last_update_utc") or "")
+    if m:
+        try:
+            day = datetime.datetime.strptime(
+                "%s %s %s" % (m.group(1), m.group(2), m.group(3)),
+                "%d %b %Y").date().isoformat()
+        except ValueError:
+            day = None
+    return {"value": float(cny), "date": day}
 
 
 def sina_flash(pages=1, page_size=50, raw_dir=None):
@@ -231,5 +256,28 @@ def daily_kline(symbol, raw_dir=None):
             "l": _f(item.get("l")), "c": _f(item.get("c")),
             "v": _f(item.get("v")), "p": _f(item.get("p")),
             "s": _f(item.get("s")),
+        })
+    return out
+
+
+def global_daily_kline(symbol, raw_dir=None):
+    """外盘日线（新浪 GlobalFutures），用于 hq 接口不可用时兜底。
+
+    返回 [{'date','open','high','low','close','volume'}]。
+    """
+    text = _get(GLOBAL_KLINE_URL + symbol, encoding="utf-8",
+                raw_dir=raw_dir, tag="gkline_" + symbol)
+    start = text.find("(")
+    end = text.rfind(")")
+    if start < 0 or end < 0:
+        raise ValueError("外盘日线返回格式异常: %s" % symbol)
+    data = json.loads(text[start + 1:end])
+    out = []
+    for item in data:
+        out.append({
+            "date": item.get("date"),
+            "open": _f(item.get("open")), "high": _f(item.get("high")),
+            "low": _f(item.get("low")), "close": _f(item.get("close")),
+            "volume": _f(item.get("volume")),
         })
     return out
